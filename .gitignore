@@ -1,0 +1,11 @@
+# 本机 / 开发期产物，不进仓库
+backup/
+research/
+.pack-check/
+tools/probe-home/
+*.out.txt
+*.tgz
+pnpm-lock.yaml
+
+# 装到 profile 时会产生（也避免被误提交）
+node_modules/
