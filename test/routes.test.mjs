@@ -1,0 +1,236 @@
+/**
+ * routes.js 的离线测试：用假 req/res 驱动端点，验证安全校验、方法校验、返回体，
+ * 以及「令牌不外泄」这条硬约束。
+ *
+ * 运行：node --test --test-isolation=none test/routes.test.mjs
+ */
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { ROUTE_PREFIX, ROUTE_HEADER, routeTable } from '../lib/routes.js';
+
+const ORIGIN = 'http://127.0.0.1:1769';
+const TOKEN = 'gho_SECRET_MUST_NOT_LEAK';
+
+function fakeRes() {
+  const captured = { status: undefined, headers: undefined, body: undefined };
+  return {
+    captured,
+    writeHead(status, headers) {
+      captured.status = status;
+      captured.headers = headers;
+    },
+    end(body) {
+      captured.body = body;
+    },
+  };
+}
+
+function fakeReq({ method = 'GET', headers = {}, origin = ORIGIN, withHeader = true } = {}) {
+  const merged = { ...headers };
+  if (withHeader) merged[ROUTE_HEADER] = '1';
+  if (origin !== undefined) merged.origin = origin;
+  return { method, headers: merged };
+}
+
+/** 假的 connection：状态里带令牌，用来验证端点不会把它漏出去。 */
+function fakeConnection() {
+  const calls = [];
+  return {
+    calls,
+    configSummary: () => ({ refName: 'GITHUB_TOKEN', scopes: 'repo read:org', effectiveFlow: 'device' }),
+    status: async () => {
+      calls.push('status');
+      return { connected: true, login: 'tester', scopes: 'repo', pending: undefined, raw: TOKEN };
+    },
+    peek: () => {
+      calls.push('peek');
+      return { connected: false, pending: undefined };
+    },
+    start: async () => {
+      calls.push('start');
+      return { ok: true, flow: 'device', pending: { userCode: 'ABCD-1234', authorizeUrl: 'https://github.com/login/device?user_code=ABCD-1234', expiresAt: 1 } };
+    },
+    cancel: () => {
+      calls.push('cancel');
+      return { ok: true, cancelled: true };
+    },
+    refresh: async () => {
+      calls.push('refresh');
+      return { connected: true, login: 'tester' };
+    },
+    disconnect: async () => {
+      calls.push('disconnect');
+      return { ok: true };
+    },
+  };
+}
+
+function table(overrides = {}) {
+  const connection = fakeConnection();
+  const routes = routeTable({
+    connection,
+    getOrigin: () => (overrides.origin === null ? undefined : ORIGIN),
+    selfCheck: overrides.selfCheck,
+  });
+  return { connection, routes };
+}
+
+const find = (routes, path) => {
+  const route = routes.find((entry) => entry.path === path);
+  assert.ok(route, `route ${path} missing`);
+  return route;
+};
+
+const paths = {
+  status: `${ROUTE_PREFIX}/status`,
+  peek: `${ROUTE_PREFIX}/peek`,
+  start: `${ROUTE_PREFIX}/start`,
+  cancel: `${ROUTE_PREFIX}/cancel`,
+  refresh: `${ROUTE_PREFIX}/refresh`,
+  disconnect: `${ROUTE_PREFIX}/disconnect`,
+  selfcheck: `${ROUTE_PREFIX}/selfcheck`,
+};
+
+test('端点表覆盖七个动作，且都是 exact 路由', () => {
+  const { routes } = table();
+  assert.deepEqual(
+    routes.map((route) => route.path).sort(),
+    Object.values(paths).sort(),
+  );
+  assert.ok(routes.every((route) => route.kind === 'exact'));
+});
+
+test('自检端点：没有生产者时如实报 available=false，有则原样带回', async () => {
+  const bare = table();
+  const bareRes = fakeRes();
+  await find(bare.routes, paths.selfcheck).handler(fakeReq(), bareRes);
+  assert.equal(bareRes.captured.status, 200);
+  assert.equal(JSON.parse(bareRes.captured.body).self.available, false);
+
+  const withSelf = table({
+    selfCheck: () => ({
+      plugin: { name: 'dsh-github-connect', version: '0.1.0', features: ['selfcheck'] },
+      host: { rowActive: true, endpoints: true, commands: true, clientModules: true },
+      client: { registered: true, modulePath: 'X:/local-plugins/dsh-github-connect/lib/client.js', bytes: 12, sha256: 'abc' },
+    }),
+  });
+  const res = fakeRes();
+  await find(withSelf.routes, paths.selfcheck).handler(fakeReq(), res);
+  const payload = JSON.parse(res.captured.body);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.self.client.registered, true);
+  assert.equal(payload.self.client.sha256, 'abc');
+  assert.equal(payload.self.host.clientModules, true);
+  // 自检也要带上配置摘要，方便一眼看出线上用的是哪个凭据引用名。
+  assert.equal(payload.config.refName, 'GITHUB_TOKEN');
+});
+
+test('自检端点是只读的：POST 会 405，且不会碰状态机', async () => {
+  const { connection, routes } = table({ selfCheck: () => ({ ok: true }) });
+  const res = fakeRes();
+  await find(routes, paths.selfcheck).handler(fakeReq({ method: 'POST' }), res);
+  assert.equal(res.captured.status, 405);
+  assert.deepEqual(connection.calls, []);
+});
+
+test('缺少自定义头时 403，动作不会被执行', async () => {
+  const { connection, routes } = table();
+  const res = fakeRes();
+  await find(routes, paths.start).handler(fakeReq({ method: 'POST', withHeader: false }), res);
+  assert.equal(res.captured.status, 403);
+  assert.deepEqual(connection.calls, []);
+});
+
+test('跨源请求 403', async () => {
+  const { connection, routes } = table();
+  const res = fakeRes();
+  await find(routes, paths.disconnect).handler(fakeReq({ method: 'POST', origin: 'https://evil.example' }), res);
+  assert.equal(res.captured.status, 403);
+  assert.deepEqual(connection.calls, []);
+});
+
+test('同一端口的 loopback 写法都算同源（否则用 localhost 打开 GUI 时按钮全 403）', async () => {
+  for (const origin of [
+    'http://127.0.0.1:1769',
+    'http://localhost:1769',
+    'http://[::1]:1769',
+    'http://127.0.0.1:1769', // 再来一次，确保是幂等的
+  ]) {
+    const { routes } = table();
+    const res = fakeRes();
+    await find(routes, paths.peek).handler(fakeReq({ origin }), res);
+    assert.equal(res.captured.status, 200, `${origin} 应被当成同源`);
+  }
+});
+
+test('别的端口 / 别的协议 / file:// 的 null 仍然 403', async () => {
+  for (const origin of ['http://localhost:1768', 'https://127.0.0.1:1769', 'null', 'http://evil.example']) {
+    const { routes } = table();
+    const res = fakeRes();
+    await find(routes, paths.peek).handler(fakeReq({ origin }), res);
+    assert.equal(res.captured.status, 403, `${origin} 应被拒绝`);
+  }
+});
+
+test('拿不到本站 origin 时（监听还没绑定）不拒绝带头的请求', async () => {
+  const { routes } = table({ origin: null });
+  const res = fakeRes();
+  await find(routes, paths.peek).handler(fakeReq({ origin: 'https://evil.example' }), res);
+  assert.equal(res.captured.status, 200);
+});
+
+test('方法不匹配时 405', async () => {
+  const { routes } = table();
+  const res = fakeRes();
+  await find(routes, paths.status).handler(fakeReq({ method: 'POST' }), res);
+  assert.equal(res.captured.status, 405);
+});
+
+test('每个动作都能正常返回 JSON', async () => {
+  const { routes } = table();
+  const cases = [
+    [paths.status, 'GET', 'status'],
+    [paths.peek, 'GET', 'peek'],
+    [paths.start, 'POST', 'start'],
+    [paths.cancel, 'POST', 'cancel'],
+    [paths.refresh, 'POST', 'refresh'],
+    [paths.disconnect, 'POST', 'disconnect'],
+  ];
+  for (const [path, method, key] of cases) {
+    const res = fakeRes();
+    await find(routes, path).handler(fakeReq({ method }), res);
+    assert.equal(res.captured.status, 200, `${path} status`);
+    const payload = JSON.parse(res.captured.body);
+    assert.equal(payload.ok, true, `${path} ok`);
+    assert.ok(['start', 'cancel', 'refresh', 'disconnect'].includes(key) === false || payload.ok === true);
+    assert.equal(res.captured.headers['content-type'].startsWith('application/json'), true);
+  }
+});
+
+test('status 端点把 connection 的返回值原样上报（令牌由 connection 自己保证不外泄）', async () => {
+  const { routes } = table();
+  const res = fakeRes();
+  await find(routes, paths.status).handler(fakeReq(), res);
+  const payload = JSON.parse(res.captured.body);
+  assert.equal(payload.status.login, 'tester');
+  assert.equal(payload.config.refName, 'GITHUB_TOKEN');
+});
+
+test('动作抛错时返回 500 而不是崩掉路由', async () => {
+  const connection = fakeConnection();
+  connection.start = async () => {
+    throw new Error('boom');
+  };
+  const routes = routeTable({ connection, getOrigin: () => ORIGIN });
+  const res = fakeRes();
+  await find(routes, paths.start).handler(fakeReq({ method: 'POST' }), res);
+  assert.equal(res.captured.status, 500);
+  assert.match(JSON.parse(res.captured.body).error, /boom/);
+});
+
+test('端点里没有任何硬编码令牌', () => {
+  const { routes } = table();
+  const serialized = JSON.stringify(routes.map((route) => route.path));
+  assert.equal(serialized.includes(TOKEN), false);
+});

@@ -1,0 +1,9 @@
+# dsh-github-connect bundle patch：插入本插件的行。
+# config 里的键都带 schema 默认值；要覆盖就在 profile 的 overrides 里替换整行 config
+# （patch 算法整行替换，不做深合并）。
+- insert:
+    - id: dsh-github-connect
+      name: dsh-github-connect
+      config:
+        refName: GITHUB_TOKEN
+        flow: auto
