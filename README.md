@@ -90,6 +90,23 @@ node tools\check-live-client.mjs    # recommended after a restart: talks to the 
 
 `verify-install-cycle.mjs` uninstalls for real, then asserts the dependency and bundle entry are gone, the payload and junction are removed, and the profile manifest is **field-for-field identical to the pre-install backup** (which also catches "uninstall took another plugin with it"); after reinstalling it checks the payload against the source **file by file by hash**. Last run: `install / uninstall / rollback: all passed ✔`.
 
+### Keeping personal configuration out of the plugin — and out of the repo
+
+Three pieces make this checkable instead of a promise:
+
+```powershell
+node tools\check-privacy.mjs --payload-only                     # the payload that lands in a profile: must be clean
+node tools\check-privacy.mjs --forbid "<your-login>"            # the whole publish set, plus your own forbidden strings
+node tools\publish.mjs --forbid "<your-login>"                  # pushes (private by default) — refuses to push if the check fails
+node tools\verify-published.mjs --forbid "<your-login>"         # downloads the repo back and verifies it standalone
+```
+
+`tools/publish-set.mjs` is the **single source of truth** for what gets published — the scanner and the uploader share it, so the set they look at cannot drift apart. `check-privacy.mjs` flags secret shapes (`gho_`/`ghp_`/`github_pat_`/`sk-`…, with an exact allowlist for the deliberate test fixtures) and environment leaks (Windows absolute paths, `/home/<user>`, plus anything passed via `--forbid`). `publish.mjs` runs that check first and stops if it fails.
+
+Contract: `lib/` + `package.json` + `cordis.patch.yml` + `install.mjs` **is the install payload and must be absolutely clean**; `test/`, `tools/` and the docs are development surface and may contain deliberate fakes — but never a real secret and never a local path. Test fixtures use the neutral login `octocat`.
+
+`publish.mjs` uses the Git Data API (blob → tree → commit → ref) for a single commit, needs no local `git`, and keeps the token in memory only (from `GITHUB_TOKEN` or `<DSH_HOME>\.credentials.yaml`; it is never printed). After pushing it reconciles every blob sha GitHub reports against the locally computed `sha1("blob <len>\0" + content)`. `verify-published.mjs` then downloads the archive and, in an isolated directory, runs the full test suite, re-runs the privacy scan **on the remote bytes**, and installs/uninstalls into a throwaway profile. Last run: `publish verification: all passed ✔` (104/104, clean privacy, clean install/uninstall).
+
 104 offline tests: engine 32, card rendering 21 (including 4 bridge tests that wire the **real** `routeTable` into the card's own `fetch`, faking only GitHub itself — so a field-name drift between card and host can no longer pass both sides), state machine 19, endpoints 13, config 9, host apply 6, real-engine end-to-end 4. `--test-isolation=none` is required on this machine: the sandbox forbids piped child stdio, so the default multi-process test runner dies with `spawn EPERM`.
 
 `test/client.test.mjs` deserves a note: the card can only really be seen in a browser, so that file loads `lib/client.js` as a **real module** (through `window.__ModuleLoader__.load`, with `require` restricted to the frozen seed table) under a tiny React stand-in plus fake fetch/timers/clipboard, then mounts every state, clicks every button and fires every timer. It catches things static review cannot — e.g. "the detail page mounts both a summary and a page instance, so one authorization opened two tabs".

@@ -216,16 +216,25 @@ dsh-github-connect\
     routes.js             # 同源 HTTP 端点 + 安全校验
     commands.js           # /github-connect、/github-status、/github-disconnect
     client.js             # 浏览器半边：插件页卡片（经典脚本，零打包）
-  test\                   # 96 条离线测试（见 §9）
+  test\                   # 104 条离线测试（见 §9）
   tools\
     verify-all.mjs        # 一条命令跑完全部验证（离线测试 → 足迹/组合 → 真宿主端点）
-    verify-install-cycle.mjs # 真跑一遍「卸载 → 回滚校验 → 重装 → 哈希校验」
+    verify-install-cycle.mjs # 真跑一遍「卸载 → 回滚校验 → 重装 → 幂等 → dry-run」
     verify-installed.mjs  # 装到 profile 后、重启前的静态端到端校验
-    boot-probe.mjs        # 用纯 Node 复刻真实宿主启动，并直接打本插件端点（PHASE D，25 项）
+    verify-live-state.mjs # 真引擎 + 真凭据跑一遍状态机（只读，不打印令牌）
+    check-privacy.mjs     # 「插件不带个人配置」的可执行检查（发布前强制跑）
+    publish-set.mjs       # 发布集合的唯一权威定义（检查扫的和推送的是同一份）
+    publish.mjs           # 推到 GitHub（Git Data API 一次提交）+ 逐文件 sha 对账
+    verify-published.mjs  # 把仓库下载回来，在独立目录里跑测试 / 查隐私 / 装一遍
     probe-device-code.mjs # 逐入口实测 github.com 可达性，维护 ipCandidates
     probe-doh.mjs         # 验证 DoH 能否取到新鲜 IP、以及那些 IP 是否可用
+    probe-served-diff.mjs # 比对「客户端正在服务的包」与工作区源码
     check-served-bundle.mjs # 问正在运行的客户端：插件端点在不在、这一版代码是哪一代
-  research\               # 客户端插件 API 与设置命名空间的调研报告（含 file:line 证据）
+
+  本机专用、**不随仓库发布**（绑定本机 Electron / asar 布局）：`boot-probe.mjs`、
+  `check-live-client.mjs`、`probe-client-graph.mjs`、`asar-identity.mjs`；
+  另有 `backup\`、`research\`、`tools\probe-home\`、`*.out.*` 也一律不进仓库（见 `.gitignore`）。
+
 ```
 
 ---
@@ -235,11 +244,11 @@ dsh-github-connect\
 **一条命令跑完全部验证**：
 
 ```powershell
-node work\dsh-github-connect\tools\verify-all.mjs             # 离线测试 + 足迹/组合 + 真宿主端点（含真网络）
-node work\dsh-github-connect\tools\verify-all.mjs --offline   # 跳过真网络那一步
+node tools\verify-all.mjs             # 离线测试 + 足迹/组合 + 真宿主端点（含真网络）
+node tools\verify-all.mjs --offline   # 跳过真网络那一步
 ```
 
-**离线测试（96 条，不联网、不碰 profile）**：
+**离线测试（104 条，不联网、不碰 profile）**：
 
 ```powershell
 $env:NODE_OPTIONS=""
@@ -306,6 +315,32 @@ node tools\verify-install-cycle.mjs
 ```
 
 它会真的卸载再重装，并断言：卸载后依赖与 bundle 都消失、副本与联接都被删、profile manifest **逐字段回到安装前的备份**（顺带抓住「卸载时误删别的插件」这类事故）；重装后副本与源码**逐文件哈希一致**、组合校验通过。最近一次：`安装/卸载/回滚：全部通过 ✔`。
+
+### 9.5 与个人配置完全脱离（可执行检查）
+
+「插件里不夹带个人配置」不靠人眼，靠三件东西：
+
+```powershell
+node tools\check-privacy.mjs --payload-only         # 只扫真正装进 profile 的负载（必须干净）
+node tools\check-privacy.mjs --forbid "<你的登录名>" # 扫整个发布集合，可多次传自定义禁止项
+```
+
+1. **`tools/publish-set.mjs` 是发布集合的唯一权威定义** —— 「检查扫哪些文件」和「推送哪些文件」共用同一份代码，否则两者会悄悄分叉，检查就失去意义；
+2. **`check-privacy.mjs`** 扫两类东西：机密形态（`gho_`/`ghp_`/`github_pat_`/`sk-`…，测试夹具走精确白名单）与环境信息（Windows 绝对路径、`/home/<user>`、以及 `--forbid` 传入的登录名/机器名），命中即非零退出；
+3. **`publish.mjs` 把检查设成硬门槛** —— 不干净就拒绝推送，不存在「先推上去再说」。（这条门槛连作者自己都拦过一回：把真实登录名写进文档示例里，推送就被拒了。）
+
+约定：**`lib/` + `package.json` + `cordis.patch.yml` + `install.mjs` 是安装负载**，必须绝对干净（不含令牌、不含任何本机路径、不含登录名）；`test/`、`tools/`、文档属于开发面，允许出现**故意**的假夹具，但同样不许出现真实机密与本机路径。测试夹具里的登录名一律用中性的 `octocat`，文档里的本机路径一律写成 `<DSH 安装目录>` 这类占位符。
+
+### 9.6 发布与「发布件验证」
+
+```powershell
+node tools\publish.mjs --forbid "<你的登录名>"           # 默认建私有仓库，一次提交；先跑隐私检查，推完逐文件 sha 对账
+node tools\verify-published.mjs --forbid "<你的登录名>"  # 把仓库下载回来，在独立目录里验证
+```
+
+`publish.mjs` 用 Git Data API（blob → tree → commit → ref）一次提交，不依赖本机 `git`，令牌只在内存里过一遍 HTTP 头（来源：`GITHUB_TOKEN` 环境变量或 `<DSH_HOME>\.credentials.yaml`，全程不打印）。推送后它把 GitHub 返回的每个 blob sha 与本机按 `sha1("blob <长度>\0" + 内容)` 算出的值逐一对账。
+
+`verify-published.mjs` 则回答「**发出去的那份能不能独立成立**」：从 GitHub 下载归档 → 在独立目录里跑完整 104 条测试 → 对**远端内容**再跑一次隐私检查 → 往一个临时 profile 装一遍再卸一遍。最近一次：`发布验证：全部通过 ✔`（104/104、隐私干净、装/卸干净）。
 
 ---
 
