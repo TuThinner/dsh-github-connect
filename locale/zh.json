@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "GitHub 连接",
+    "description": "在 DSH 中连接 GitHub：在浏览器中确认授权，令牌只保存在本机。",
+    "detail": "docs/DETAIL.md"
+  }
+}

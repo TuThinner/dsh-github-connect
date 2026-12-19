@@ -66,7 +66,7 @@ for (const base of bases) {
       const right = response.status === 200 && text.includes('__ModuleLoader__.load') && text.includes(OURS);
       console.log(
         `  ${right ? 'OK  ' : 'BAD '} ${url.slice(0, 70)} status=${response.status} bytes=${text.length} ` +
-          `moduleLoader=${text.includes('__ModuleLoader__.load')} pluginsItem=${text.includes('plugins.item')}`,
+          `moduleLoader=${text.includes('__ModuleLoader__.load')} bundleConfig=${text.includes('plugins.bundle.config')}`,
       );
       if (right) ok += 1;
     } catch (error) {

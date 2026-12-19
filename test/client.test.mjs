@@ -152,10 +152,30 @@ function walk(node, visit) {
 /** 把树里的可见文本拼起来（Button 的文案也算）。 */
 function textOf(node) {
   const parts = [];
-  walk(node, (element) => {
-    if (typeof element.props.children === 'string') parts.push(element.props.children);
-  });
+  const visit = (value) => {
+    if (Array.isArray(value)) {
+      for (const child of value) visit(child);
+      return;
+    }
+    if (typeof value === 'string' || typeof value === 'number') {
+      parts.push(String(value));
+      return;
+    }
+    if (value === null || value === undefined || typeof value !== 'object' || value.$$el !== true) return;
+    visit(value.props.children);
+  };
+  visit(node);
   return parts.join(' ');
+}
+
+/** 去掉指定类型的节点，拿到真正会出现在该层 DOM 的文本（弹窗关闭时不展示正文）。 */
+function withoutType(node, type) {
+  if (Array.isArray(node)) {
+    return node.map((child) => withoutType(child, type)).filter((child) => child !== null && child !== undefined);
+  }
+  if (node === null || node === undefined || typeof node !== 'object' || node.$$el !== true) return node;
+  if (node.type === type) return null;
+  return { ...node, props: { ...node.props, children: withoutType(node.props.children, type) } };
 }
 
 /** 按文案找按钮（primitives.Button 的桩）。 */
@@ -178,7 +198,7 @@ function labelsOf(node, ButtonStub) {
 // ------------------------------------------------------------------- 客户端宿主环境
 
 /** 每次测试独立的环境：模块加载、假 ctx、假 fetch/定时器/clipboard。 */
-function createEnvironment({ responses = {} } = {}) {
+function createEnvironment({ responses = {}, openMode = 'ok', protocol = 'http:' } = {}) {
   const dictionaries = {};
   const calls = [];
   const opened = [];
@@ -239,10 +259,12 @@ function createEnvironment({ responses = {} } = {}) {
     load() {
       const fetchStub = async (url, options = {}) => {
         const path = String(url).replace(/^.*\/dsh-github-connect/, '') || String(url);
-        calls.push({ url: String(url), path, method: options.method ?? 'GET', headers: options.headers });
-        const handler = responses[path === '' ? '/' : path];
+        const body = typeof options.body === 'string' ? JSON.parse(options.body) : undefined;
+        calls.push({ url: String(url), path, method: options.method ?? 'GET', headers: options.headers, body });
+        const lookup = path.split('?')[0];
+        const handler = responses[lookup === '' ? '/' : lookup];
         if (handler === undefined) return { ok: false, status: 404, json: async () => ({ ok: false, error: 'HTTP 404' }) };
-        const result = await (typeof handler === 'function' ? handler(options) : handler);
+        const result = await (typeof handler === 'function' ? handler({ method: options.method ?? 'GET', headers: options.headers, body }) : handler);
         if (result instanceof Error) throw result;
         return { ok: result.status === undefined ? true : result.status < 300, status: result.status ?? 200, json: async () => result.payload };
       };
@@ -256,11 +278,19 @@ function createEnvironment({ responses = {} } = {}) {
           },
           open(url, target, features) {
             opened.push({ url, target, features });
-            return { closed: false };
+            if (openMode === 'throw') throw new Error('popup blocked');
+            // 被弹窗拦截时，浏览器会让 window.open 返回 null。
+            return openMode === 'null' ? null : { closed: false };
           },
         },
         fetch: fetchStub,
-        navigator: { clipboard: { writeText: async (text) => void clipboard.push(text) } },
+        // 页面 origin：普通浏览器是 http:，DSH 桌面壳是 dsh-app:。
+        location: { protocol },
+        navigator: {
+          clipboard: { writeText: async (text) => void clipboard.push(text) },
+          // 测试里默认「不是手势」：这正是原来那套 effect 里自动打开会失败的场景。
+          userActivation: { isActive: false },
+        },
         document: {},
         setInterval(fn, ms) {
           const id = nextTimer++;
@@ -323,7 +353,7 @@ function createEnvironment({ responses = {} } = {}) {
 
       const plugin = environment.spec.factory(requireStub);
       plugin.apply(ctx);
-      assert.equal(environment.injectedInto, 'plugins.item');
+      assert.equal(environment.injectedInto, 'plugins.bundle.config');
       card = slotComponent;
       environment.component = card;
       environment.plugin = plugin;
@@ -334,7 +364,34 @@ function createEnvironment({ responses = {} } = {}) {
 
   environment.primitives = {
     Button: function Button(props) {
-      return createElement('button', { disabled: props.disabled, onClick: props.onClick, 'data-variant': props.variant }, props.children);
+      return createElement(
+        'button',
+        {
+          disabled: props.disabled,
+          onClick: props.onClick,
+          'data-variant': props.variant,
+          className: props.className,
+          'aria-haspopup': props['aria-haspopup'],
+          'aria-expanded': props['aria-expanded'],
+        },
+        props.children,
+      );
+    },
+    Modal: function Modal(props) {
+      if (props.open !== true) return null;
+      return createElement(
+        'div',
+        {
+          role: 'dialog',
+          'aria-label': props.title,
+          'data-class-name': props.className,
+          'data-content-class': props.contentClassName,
+        },
+        [props.children, props.footer],
+      );
+    },
+    MarkdownText: function MarkdownText(props) {
+      return createElement('article', { 'data-markdown-omits-html': props.omitHtml === true }, props.text);
     },
   };
 
@@ -386,20 +443,33 @@ const DISCONNECTED = {
 
 const ok = (payload) => () => ({ status: 200, payload }) ;
 
+/** 0.1.2 宿主的能力位：卡片据此决定「预取 + 让宿主打开」还是退回旧路径。 */
+const CAPS = ['arm-prestage', 'host-open', 'connect-log', 'reachability'];
+const capable = (payload) => ({ ...payload, capabilities: CAPS });
+
 // --------------------------------------------------------------------------- 测试
 
-test('装载契约：只 require 种子表里的名字，并注册 plugins.item 槽位', () => {
+test('装载契约：只 require 种子表里的名字，并按包名注册 plugins.bundle.config', () => {
   const environment = createEnvironment();
   environment.load();
 
   assert.deepEqual(environment.plugin.inject, ['slots', 'locale']);
-  assert.equal(environment.slotOptions.name, 'plugins.item');
-  assert.equal(environment.slotOptions.id, 'dsh-github-connect');
-  assert.equal(typeof environment.slotOptions.order, 'number');
+  // keyed 槽位：key 必须是组合包的包名，插件页据此把卡片放进该 bundle 自己的页面。
+  assert.equal(environment.slotOptions.name, 'plugins.bundle.config');
+  assert.equal(environment.slotOptions.key, 'dsh-github-connect');
+  assert.equal(environment.slotOptions.id, undefined, 'keyed 槽位不接受 list 槽位的 id');
   assert.equal(environment.slotOptions.locale, 'dsh-github-connect');
-  assert.equal(environment.slotOptions.label(), 'GitHub 连接');
   assert.equal(environment.dictionaries['dsh-github-connect'].zh.title, 'GitHub 连接');
   assert.equal(environment.dictionaries['dsh-github-connect'].en.title, 'GitHub connection');
+});
+
+test('使用说明弹窗里的中英文正文与仓库 README 同步', () => {
+  const block = /\/\* README_EMBED_START \*\/\n\t\tconst README_TEXT = (\{.*\});\n\t\t\/\* README_EMBED_END \*\//.exec(SOURCE);
+  assert.ok(block !== null, 'lib/client.js 必须有 README 嵌入标记');
+  const embedded = JSON.parse(block[1]);
+  const normalize = (text) => text.replaceAll('\r\n', '\n');
+  assert.equal(embedded.zh, normalize(readFileSync(new URL('../README.zh.md', import.meta.url), 'utf8')));
+  assert.equal(embedded.en, normalize(readFileSync(new URL('../README.md', import.meta.url), 'utf8')));
 });
 
 test('summary 视图：未连接 / 等待授权 / 已连接都只报状态', async () => {
@@ -439,9 +509,14 @@ test('page 视图（未连接）：按钮会发出 POST /start 并带上自定�
   });
   environment.load();
   const { mounter, tree } = mountCard(environment, { view: 'page' });
-  assert.match(textOf(tree), /还没有令牌/);
+  assert.match(textOf(tree), /正在检查连接…/, '首次读取状态时不能闪现「未连接」');
+  assert.match(textOf(tree), /检查中/);
+  assert.equal(findButton(tree, '连接 GitHub', environment.primitives.Button), undefined, '加载时还不提供错误的主操作');
+  await environment.settle();
+  const readyTree = mounter.render({ view: 'page' });
+  assert.match(textOf(readyTree), /将打开浏览器完成授权/);
 
-  const button = findButton(tree, '连接 GitHub', environment.primitives.Button);
+  const button = findButton(readyTree, '连接 GitHub', environment.primitives.Button);
   assert.ok(button !== undefined, '未连接时必须给出「连接 GitHub」按钮');
   assert.equal(button.props.variant, 'primary');
 
@@ -453,6 +528,103 @@ test('page 视图（未连接）：按钮会发出 POST /start 并带上自定�
   assert.ok(startCall !== undefined, '点击后要调用 /start');
   assert.equal(startCall.method, 'POST');
   assert.equal(startCall.headers['x-dsh-github-connect'], '1');
+});
+
+test('详情页首屏：只显示状态、主操作与按需入口，不再铺开说明文字', async () => {
+  const environment = createEnvironment({ responses: { '/status': ok(DISCONNECTED), '/peek': ok(DISCONNECTED) } });
+  environment.load();
+  const { mounter } = mountCard(environment, { view: 'page' });
+  await environment.settle();
+  const tree = mounter.render({ view: 'page' });
+  const visibleText = textOf(withoutType(tree, environment.primitives.Modal));
+
+  assert.match(visibleText, /未连接/);
+  assert.match(visibleText, /连接 GitHub 账号/);
+  assert.match(visibleText, /连接 GitHub/);
+  assert.match(visibleText, /使用说明/);
+  assert.match(visibleText, /排查问题/);
+  assert.doesNotMatch(visibleText, /使用方式/);
+  assert.doesNotMatch(visibleText, /Authorize/, '操作步骤移到 README，不在首屏堆叠');
+  assert.doesNotMatch(visibleText, /\/github-connect/, '命令入口放在 README 和排查信息里');
+
+  let diagnostics;
+  let modal;
+  walk(tree, (element) => {
+    if (element.type === 'details') diagnostics = element;
+    if (element.type === environment.primitives.Modal) modal = element;
+  });
+  assert.ok(diagnostics !== undefined, '应有折叠的排查问题区域');
+  assert.equal(diagnostics.props.open, undefined, '排查问题默认折叠');
+  assert.equal(diagnostics.props.className, 'dsh-gc-diag');
+  assert.ok(modal !== undefined);
+  assert.equal(modal.props.open, false, '使用说明弹窗初始关闭');
+  assert.equal(modal.props.className, 'dsh-gc-readme-dialog');
+});
+
+test('加载失败：状态与空态可区分，显示原因并可原地重试', async () => {
+  let fail = true;
+  const environment = createEnvironment({
+    responses: {
+      '/status': () => {
+        if (fail) throw new Error('network down');
+        return { status: 200, payload: DISCONNECTED };
+      },
+      '/peek': ok(DISCONNECTED),
+    },
+  });
+  environment.load();
+  const { mounter } = mountCard(environment, { view: 'page' });
+  await environment.settle();
+  mounter.render({ view: 'page' });
+  const failedText = textOf(mounter.tree);
+  assert.match(failedText, /无法读取连接状态/);
+  assert.match(failedText, /读取失败/);
+  assert.match(failedText, /出错了：network down/);
+  assert.doesNotMatch(failedText, /未连接/);
+  const retry = findButton(mounter.tree, '重试', environment.primitives.Button);
+  assert.ok(retry !== undefined, '读取失败应提供重试');
+  assert.equal(retry.props.variant, 'primary');
+
+  fail = false;
+  retry.props.onClick();
+  await environment.settle();
+  mounter.render({ view: 'page' });
+  assert.match(textOf(mounter.tree), /未连接/);
+  assert.match(textOf(mounter.tree), /连接 GitHub/);
+  assert.match(textOf(mounter.tree), /排查问题/);
+});
+
+test('使用说明：点击后打开弹窗，展示内嵌的完整 README，关闭后首屏仍然简洁', async () => {
+  const environment = createEnvironment({ responses: { '/status': ok(DISCONNECTED), '/peek': ok(DISCONNECTED) } });
+  environment.load();
+  const { mounter } = mountCard(environment, { view: 'page' });
+  await environment.settle();
+
+  const guide = findButton(mounter.tree, '使用说明', environment.primitives.Button);
+  assert.ok(guide !== undefined, '首屏应有「使用说明」入口');
+  assert.equal(guide.props['aria-haspopup'], 'dialog');
+  assert.equal(guide.props['aria-expanded'], false);
+  guide.props.onClick();
+  await environment.settle();
+  let modal;
+  let markdown;
+  walk(mounter.render({ view: 'page' }), (element) => {
+    if (element.type === environment.primitives.Modal) modal = element;
+    if (element.type === environment.primitives.MarkdownText) markdown = element;
+  });
+  assert.ok(modal !== undefined);
+  assert.equal(modal.props.open, true);
+  assert.equal(modal.props.title, '使用说明');
+  assert.match(markdown.props.text, /^# dsh-github-connect/);
+  assert.match(markdown.props.text, /## 快速开始/);
+  assert.equal(markdown.props.omitHtml, true);
+
+  const close = modal.props.footer;
+  assert.ok(close !== undefined && close.props.children === '关闭', '弹窗应有明确的关闭按钮');
+  close.props.onClick();
+  await environment.settle();
+  mounter.render({ view: 'page' });
+  assert.equal(textOf(withoutType(mounter.tree, environment.primitives.Modal)).includes('## 快速开始'), false);
 });
 
 test('page 视图（等待授权）：大字用户码 + 倒计时 + 取消', async () => {
@@ -488,21 +660,198 @@ test('page 视图（等待授权）：大字用户码 + 倒计时 + 取消', asy
   assert.ok(environment.calls.some((call) => call.path === '/cancel' && call.method === 'POST'));
 });
 
-test('关键需求：拿到设备码就自动打开授权页并自动复制用户码，且只做一次', async () => {
-  const environment = createEnvironment({ responses: { '/status': ok(PENDING_DEVICE), '/peek': ok(PENDING_DEVICE) } });
+test('关键需求：点「连接 GitHub」时由宿主打开授权页（不再依赖 effect 里的 window.open）', async () => {
+  const armedAt = Date.now() + 600_000;
+  const pending = { ...PENDING_DEVICE.status.pending, attempt: 'a0000001', expiresAt: armedAt };
+  const environment = createEnvironment({
+    responses: {
+      '/status': ok(capable({ status: { connected: false }, config: DISCONNECTED.config })),
+      '/peek': ok(capable({ status: { connected: false }, config: DISCONNECTED.config })),
+      '/arm': ok({
+        ok: true,
+        flow: 'device',
+        prestaged: true,
+        armed: { attempt: 'a0000001', userCode: 'ABCD-1234', authorizeUrl: pending.authorizeUrl, expiresAt: armedAt },
+        status: { connected: false },
+        config: DISCONNECTED.config,
+      }),
+      '/open': ok({ ok: true, opened: true, method: 'rundll32' }),
+      '/claim': ok({ ok: true, pending, status: { connected: false, pending } }),
+      '/event': ok({ ok: true }),
+      '/log': ok({ ok: true, entries: [], meta: { available: true, file: 'C:/logs/connect-2026-11-15.jsonl' } }),
+    },
+  });
   environment.load();
   const { mounter } = mountCard(environment, { view: 'page' });
   await environment.settle();
   mounter.render({ view: 'page' });
 
-  assert.equal(environment.opened.length, 1, '应自动打开一次授权页');
-  assert.equal(environment.opened[0].url, 'https://github.com/login/device?user_code=ABCD-1234');
-  assert.ok(environment.clipboard.includes('ABCD-1234'), '用户码应进剪贴板');
+  // 一进页面就预取设备码（点连接时授权 URL 已经在手里）。
+  assert.equal(environment.calls.filter((call) => call.path === '/arm').length, 1, '挂载时预取一次设备码');
+  assert.match(textOf(mounter.tree), /已预取授权码/);
+  assert.equal(environment.opened.length, 0, '预取不应该打开任何页面（用户还没点）');
 
-  // 再渲染几轮（模拟轮询回来同样的 pending）也不能重复弹窗。
+  const connect = findButton(mounter.tree, '连接 GitHub', environment.primitives.Button);
+  assert.ok(connect !== undefined);
+  connect.props.onClick();
+  await environment.settle();
   mounter.render({ view: 'page' });
+
+  const opens = environment.calls.filter((call) => call.path === '/open');
+  assert.equal(opens.length, 1, '点一次连接只打开一次授权页');
+  assert.equal(opens[0].method, 'POST');
+  assert.equal(opens[0].body.url, 'https://github.com/login/device?user_code=ABCD-1234');
+  assert.equal(environment.opened.length, 0, '宿主能打开时不该再走 window.open（会开两个页面）');
+
+  const claims = environment.calls.filter((call) => call.path === '/claim');
+  assert.equal(claims.length, 1, '打开之后要认领预取码开始等授权');
+  assert.equal(claims[0].body.attempt, 'a0000001');
+
+  assert.match(textOf(mounter.tree), /ABCD-1234/, '用户码要显示出来');
+  assert.ok(environment.clipboard.includes('ABCD-1234'), '用户码要进剪贴板（授权页输入框为空时能直接粘）');
+});
+
+test('宿主打开失败时退回 window.open，并把失败如实说出来', async () => {
+  const environment = createEnvironment({
+    responses: {
+      '/status': ok(capable({ status: { connected: false }, config: DISCONNECTED.config })),
+      '/peek': ok(capable({ status: { connected: false }, config: DISCONNECTED.config })),
+      '/arm': ok({ ok: false, error: 'github.com 不可达' }),
+      '/start': ok({ ok: true, flow: 'device', pending: { ...PENDING_DEVICE.status.pending, attempt: 'a2' }, config: DISCONNECTED.config }),
+      '/open': ok({ ok: true, opened: false, method: 'rundll32', error: '启动 rundll32 失败：EPERM' }),
+      '/event': ok({ ok: true }),
+      '/log': ok({ ok: true, entries: [], meta: { available: true } }),
+    },
+    openMode: 'null',
+  });
+  environment.load();
+  const { mounter } = mountCard(environment, { view: 'page' });
+  await environment.settle();
+
+  // 预取失败也要让用户知道，并且点击时还能再试一次（走 /start）。
+  assert.match(textOf(mounter.tree), /预取授权码失败/);
+
+  const connect = findButton(mounter.tree, '连接 GitHub', environment.primitives.Button);
+  connect.props.onClick();
+  await environment.settle();
   mounter.render({ view: 'page' });
-  assert.equal(environment.opened.length, 1);
+
+  assert.equal(environment.opened.length, 1, '宿主开不了时用 window.open 兜底');
+  const text = textOf(mounter.tree);
+  assert.match(text, /没能自动打开授权页/, 'window.open 返回 null（被拦）时必须说失败，不能假装成功');
+  assert.match(text, /打开授权页/);
+});
+
+test('日志面板：显示每一步、日志文件路径，并能刷新', async () => {
+  const entries = [
+    { seq: 1, ms: Date.now() - 5000, time: new Date().toISOString(), level: 'info', event: 'arm.ok', message: '已预取设备码 ABCD-1234' },
+    { seq: 2, ms: Date.now() - 3000, time: new Date().toISOString(), level: 'warn', event: 'network.fail', message: '授权页主机不可达：tls-reset' },
+  ];
+  const environment = createEnvironment({
+    responses: {
+      '/status': ok(capable({ status: { connected: false }, config: DISCONNECTED.config })),
+      '/peek': ok(capable({ status: { connected: false }, config: DISCONNECTED.config })),
+      '/arm': ok({ ok: true, armed: undefined }),
+      '/log': ok({ ok: true, entries, meta: { available: true, file: '<DSH_HOME>/logs/dsh-github-connect/connect-2026-11-15.jsonl' } }),
+    },
+  });
+  environment.load();
+  const { mounter } = mountCard(environment, { view: 'page' });
+  await environment.settle();
+  const text = textOf(mounter.render({ view: 'page' }));
+
+  assert.match(text, /连接日志/);
+  assert.match(text, /已预取设备码 ABCD-1234/);
+  assert.match(text, /授权页主机不可达/);
+  assert.match(text, /connect-2026-11-15\.jsonl/, '要能看到日志文件在哪');
+
+  const before = environment.calls.filter((call) => call.path.startsWith('/log')).length;
+  const refresh = findButton(mounter.tree, '刷新日志', environment.primitives.Button);
+  assert.ok(refresh !== undefined, '日志面板要有刷新按钮');
+  refresh.props.onClick();
+  await environment.settle();
+  assert.ok(environment.calls.filter((call) => call.path.startsWith('/log')).length > before, '点了刷新要重新读日志');
+});
+
+test('旧宿主（没有 0.1.2 能力位）不预取、走旧打开方式，并在卡片上明说需要重启', async () => {
+  const environment = createEnvironment({
+    responses: {
+      '/status': ok(DISCONNECTED),
+      '/peek': ok(DISCONNECTED),
+      '/start': ok({ ok: true, flow: 'device', pending: { ...PENDING_DEVICE.status.pending }, config: DISCONNECTED.config }),
+    },
+  });
+  environment.load();
+  const { mounter } = mountCard(environment, { view: 'page' });
+  await environment.settle();
+  assert.match(textOf(mounter.tree), /宿主还是旧版本/);
+  assert.equal(environment.calls.filter((call) => call.path === '/arm').length, 0, '旧宿主没有 /arm，不该去撞 404');
+
+  const connect = findButton(mounter.tree, '连接 GitHub', environment.primitives.Button);
+  connect.props.onClick();
+  await environment.settle();
+  mounter.render({ view: 'page' });
+  assert.equal(environment.opened.length, 1, '旧宿主只能用 window.open');
+});
+
+test('旧宿主 + 桌面壳：点击当下同步打开（不等 /start），且只开一个页面', async () => {
+  const environment = createEnvironment({
+    protocol: 'dsh-app:',
+    responses: {
+      '/status': ok(DISCONNECTED),
+      '/peek': ok(DISCONNECTED),
+      // /start 故意慢 30ms：证明页面是在点击的同一个任务里打开的，不是等它回来才开。
+      '/start': async () => {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return { status: 200, payload: { ok: true, flow: 'device', pending: { ...PENDING_DEVICE.status.pending }, config: DISCONNECTED.config } };
+      },
+      '/event': ok({ ok: true }),
+    },
+    // 桌面壳里 window.open 一定返回 null（壳转 shell.openExternal 后 deny），不能算失败。
+    openMode: 'null',
+  });
+  environment.load();
+  const { mounter } = mountCard(environment, { view: 'page' });
+  await environment.settle();
+
+  const connect = findButton(mounter.tree, '连接 GitHub', environment.primitives.Button);
+  connect.props.onClick();
+  // 还没等任何请求回来，页面就应该已经交给系统浏览器了。
+  assert.equal(environment.opened.length, 1, '点击当下就要同步打开');
+  assert.match(environment.opened[0].url, /\/login\/device$/, '还没有码时先打开设备页');
+
+  // /start 故意慢 30ms，要等真实计时器过去再断言后续状态。
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  await environment.settle();
+  mounter.render({ view: 'page' });
+  assert.equal(environment.opened.length, 1, '/start 回来后不能再开第二个页面');
+  const text = textOf(mounter.tree);
+  assert.doesNotMatch(text, /没能自动打开授权页/, '桌面壳返回 null 不等于被拦');
+  assert.match(text, /ABCD-1234/, '码拿到后要显示出来');
+});
+
+test('旧宿主 + 已经在等待授权：点击直接打开带码的地址，不再申请新码', async () => {
+  const environment = createEnvironment({
+    protocol: 'http:',
+    responses: {
+      '/status': ok(PENDING_DEVICE),
+      '/peek': ok(PENDING_DEVICE),
+      '/cancel': ok({ ok: true, cancelled: true, ...DISCONNECTED }),
+    },
+  });
+  environment.load();
+  const { mounter } = mountCard(environment, { view: 'page' });
+  await environment.settle();
+  assert.equal(environment.opened.length, 0, '挂载时不该自己弹页面');
+
+  // 等待授权状态下没有「连接 GitHub」按钮，用「再打开一次」。
+  const reopen = findButton(mounter.tree, '再打开一次', environment.primitives.Button);
+  assert.ok(reopen !== undefined, '等待授权时要有「再打开一次」');
+  reopen.props.onClick();
+  await environment.settle();
+  assert.equal(environment.opened.length, 1, '点击即打开');
+  assert.match(environment.opened[0].url, /user_code=ABCD-1234/, '已有码时要带上码');
+  assert.equal(environment.calls.filter((call) => call.path === '/start').length, 0, '已有 pending 不该再申请新码');
 });
 
 test('page 视图（已连接）：身份/权限/凭据引用 + 断开按钮', async () => {
@@ -671,8 +1020,25 @@ test('卸载后定时器全清（轮询 + 倒计时）', async () => {
   assert.equal(environment.calls.length, before);
 });
 
-test('详情页同时挂 summary + page 两个实例时，同一次授权只自动开一次授权页', async () => {
-  const environment = createEnvironment({ responses: { '/status': ok(PENDING_DEVICE), '/peek': ok(PENDING_DEVICE) } });
+test('详情页同时挂 summary + page 两个实例时：只预取一次、点一次只打开一次', async () => {
+  const armedAt = Date.now() + 600_000;
+  const pending = { ...PENDING_DEVICE.status.pending, attempt: 'a3', expiresAt: armedAt };
+  const environment = createEnvironment({
+    responses: {
+      '/status': ok(capable({ status: { connected: false }, config: DISCONNECTED.config })),
+      '/peek': ok(capable({ status: { connected: false }, config: DISCONNECTED.config })),
+      '/arm': ok({
+        ok: true,
+        armed: { attempt: 'a3', userCode: 'ABCD-1234', authorizeUrl: pending.authorizeUrl, expiresAt: armedAt },
+        status: { connected: false },
+        config: DISCONNECTED.config,
+      }),
+      '/open': ok({ ok: true, opened: true, method: 'rundll32' }),
+      '/claim': ok({ ok: true, pending, status: { connected: false, pending } }),
+      '/event': ok({ ok: true }),
+      '/log': ok({ ok: true, entries: [], meta: { available: true } }),
+    },
+  });
   environment.load();
   const summary = mountCard(environment, { view: 'summary' });
   const page = mountAnother(environment, { view: 'page' });
@@ -680,10 +1046,16 @@ test('详情页同时挂 summary + page 两个实例时，同一次授权只自�
   summary.mounter.render({ view: 'summary' });
   page.mounter.render({ view: 'page' });
 
-  assert.equal(environment.opened.length, 1, '两个实例只能弹一次窗');
-  assert.equal(environment.clipboard.filter((text) => text === 'ABCD-1234').length, 1, '剪贴板也只写一次');
+  assert.equal(environment.calls.filter((call) => call.path === '/arm').length, 1, 'summary 实例不该再预取一次');
+  assert.equal(environment.opened.length, 0, '没点击就不该打开页面');
+
+  const connect = findButton(page.mounter.tree, '连接 GitHub', environment.primitives.Button);
+  connect.props.onClick();
+  await environment.settle();
+
+  assert.equal(environment.calls.filter((call) => call.path === '/open').length, 1, '点一次只能开一个授权页');
+  assert.equal(environment.opened.length, 0);
   assert.match(textOf(page.mounter.tree), /ABCD-1234/);
-  assert.match(textOf(summary.mounter.tree), /等待授权 · ABCD-1234/);
 });
 
 test('倒计时到 0 也不会变成负数', async () => {
@@ -712,6 +1084,8 @@ function bridge({ credential, engineOverrides = {} } = {}) {
   const values = new Map();
   if (credential !== undefined) values.set('GITHUB_TOKEN', credential);
   const calls = [];
+  const opened = [];
+  const logEntries = [];
   const engine = {
     createTransport: () => ({ host: 'github.com' }),
     requestDeviceCode: async () => {
@@ -750,7 +1124,25 @@ function bridge({ credential, engineOverrides = {} } = {}) {
     engine,
     logger: { info() {}, warn() {} },
   });
-  const routes = routeTable({ connection, getOrigin: () => 'http://127.0.0.1:1769' });
+  const routes = routeTable({
+    connection,
+    getOrigin: () => 'http://127.0.0.1:1769',
+    capabilities: CAPS,
+    // 宿主侧打开器：真宿主会调系统浏览器，这里只记录「卡片真的请它开了」。
+    opener: {
+      open: async (url) => {
+        opened.push(url);
+        return { ok: true, method: 'fake-rundll32', url };
+      },
+    },
+    log: {
+      info: (event, message) => logEntries.push({ seq: logEntries.length + 1, ms: Date.now(), level: 'info', event, message }),
+      warn: (event, message) => logEntries.push({ seq: logEntries.length + 1, ms: Date.now(), level: 'warn', event, message }),
+      error: (event, message) => logEntries.push({ seq: logEntries.length + 1, ms: Date.now(), level: 'error', event, message }),
+      recent: (limit) => logEntries.slice(-limit),
+      describe: () => ({ available: true, file: 'C:/tmp/connect-log.jsonl' }),
+    },
+  });
 
   /**
    * 把真端点接进卡片的 fetch。
@@ -761,24 +1153,29 @@ function bridge({ credential, engineOverrides = {} } = {}) {
   for (const route of routes) {
     responses[route.path.replace('/dsh-github-connect', '')] = async (options = {}) => {
       let captured;
-      await route.handler(
-        {
-          method: options.method ?? 'GET',
-          headers: { ...(options.headers ?? {}), 'x-dsh-github-connect': '1', origin: 'http://127.0.0.1:1769' },
+      const req = {
+        method: options.method ?? 'GET',
+        url: route.path,
+        headers: { ...(options.headers ?? {}), 'x-dsh-github-connect': '1', origin: 'http://127.0.0.1:1769' },
+        on(event, handler) {
+          if (event === 'data' && options.body !== undefined) handler(Buffer.from(JSON.stringify(options.body)));
+          if (event === 'end') handler();
+          return req;
         },
-        {
-          writeHead(status) {
-            captured = { status };
-          },
-          end(body) {
-            captured.body = body;
-          },
+        destroy() {},
+      };
+      await route.handler(req, {
+        writeHead(status) {
+          captured = { status };
         },
-      );
+        end(body) {
+          captured.body = body;
+        },
+      });
       return { status: captured.status, payload: JSON.parse(captured.body) };
     };
   }
-  return { connection, routes, responses, calls, credentials };
+  return { connection, routes, responses, calls, credentials, opened, logEntries };
 }
 
 /** 可控门闩：让「授权还挂着」这个中间态可被稳定观察到（否则假 GitHub 秒回令牌，卡片直接跳到已连接）。 */
@@ -810,13 +1207,14 @@ test('桥接：未连接 → 点「连接 GitHub」→ 用户码可见且已复�
   connect.props.onClick();
   await environment.settle();
 
-  // 授权进行中：用户码来自真实 /start 的返回体，授权页自动打开、用户码已复制。
+  // 授权进行中：用户码来自真实 /start（或 /arm）的返回体，授权页交给宿主打开、用户码已复制。
   const text = textOf(mounter.tree);
-  assert.match(text, /WXYZ-9876/, `用户码必须取自真实 /start 的返回体：${text}`);
+  assert.match(text, /WXYZ-9876/, `用户码必须取自真实端点的返回体：${text}`);
   assert.ok(
-    environment.opened.some((entry) => entry.url.includes('user_code=WXYZ-9876')),
-    '必须自动打开带用户码的授权页',
+    link.opened.some((url) => url.includes('user_code=WXYZ-9876')),
+    '必须请宿主用系统浏览器打开带用户码的授权页',
   );
+  assert.equal(environment.opened.length, 0, '宿主能打开时不该再走 window.open');
   assert.ok(environment.clipboard.includes('WXYZ-9876'), '用户码必须进剪贴板');
 
   // 授权完成：真状态机拿到令牌、写进凭据、状态变已连接。

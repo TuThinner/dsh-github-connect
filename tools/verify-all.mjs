@@ -21,7 +21,7 @@ const OFFLINE = args.includes('--offline');
 const profileIndex = args.indexOf('--profile');
 const PROFILE = profileIndex === -1 ? undefined : args[profileIndex + 1];
 
-const TESTS = ['apply', 'client', 'config', 'connection', 'e2e', 'oauth', 'routes']
+const TESTS = ['apply', 'client', 'config', 'connection', 'e2e', 'log', 'oauth', 'opener', 'routes']
   .map((name) => join(ROOT, 'test', `${name}.test.mjs`))
   .filter((path) => existsSync(path));
 

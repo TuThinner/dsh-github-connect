@@ -33,6 +33,9 @@ const INCLUDE = [
   'LICENSE',
   '.gitignore',
   'lib',
+  'locale',
+  'docs',
+  'icon.svg',
   'test',
   'tools',
 ];

@@ -8,7 +8,15 @@
  * 运行：node --test --test-isolation=none test/apply.test.mjs
  */
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+
+// `apply()` 会建真实连接日志（默认落在 <DSH_HOME>/logs 下）。测试必须把它重定向到
+// 临时目录：否则每跑一次测试就往用户的真实日志里塞一对 log.start / warmup，
+// 用户排查时会被这些噪音误导（本机真的踩过：日志里 30 多条 test 产生的 log.start）。
+process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-gh-apply-home-'));
 
 const NAME = 'dsh-github-connect';
 
@@ -98,19 +106,29 @@ test('apply 会挂上服务、端点与斜杠命令', async () => {
   assert.ok(service !== undefined, '必须 provide githubConnect 服务');
   assert.deepEqual(
     Object.keys(service).sort(),
-    ['cancel', 'configSummary', 'disconnect', 'peek', 'refresh', 'start', 'status'].sort(),
+    ['arm', 'cancel', 'claim', 'configSummary', 'disconnect', 'logPath', 'peek', 'probeNetwork', 'refresh', 'start', 'status'].sort(),
   );
   const status = await service.status();
   assert.equal(status.connected, false);
   assert.equal(service.configSummary().refName, 'GITHUB_TOKEN');
   assert.equal(service.configSummary().effectiveFlow, 'device');
+  // 日志必须落在测试自己的临时 DSH_HOME 里，绝不能写到用户的真实日志目录。
+  assert.ok(
+    service.logPath().directory.includes('dsh-gh-apply-home-'),
+    `apply() 的日志目录必须被重定向到临时目录：${service.logPath().directory}`,
+  );
 
   // HTTP 端点
   assert.deepEqual(
     state.routes.map((route) => route.path).sort(),
     [
+      '/dsh-github-connect/arm',
       '/dsh-github-connect/cancel',
+      '/dsh-github-connect/claim',
       '/dsh-github-connect/disconnect',
+      '/dsh-github-connect/event',
+      '/dsh-github-connect/log',
+      '/dsh-github-connect/open',
       '/dsh-github-connect/peek',
       '/dsh-github-connect/refresh',
       '/dsh-github-connect/selfcheck',
@@ -126,8 +144,15 @@ test('apply 会挂上服务、端点与斜杠命令', async () => {
   );
   assert.ok(state.commands.every((command) => typeof command.handler === 'function'));
 
-  // 生命周期：dispose 会挂上
-  assert.deepEqual(state.disposeHandlers.map((entry) => entry.event), ['dispose']);
+  // 生命周期：卸载走 ctx.effect 的清理函数。
+  // 0.2.2 的 cordis（@deepseek-ai/cordis 4.1）**没有 `dispose` 事件**
+  // （src/{events,fiber}.ts 全文 0 命中），所以这里断言 teardown effect，
+  // 而不是旧的 ctx.on('dispose', …)。
+  const teardown = state.effects.find((entry) => entry.label === 'dsh-github-connect: teardown');
+  assert.ok(teardown !== undefined, '必须挂上 teardown effect');
+  assert.equal(typeof teardown.dispose, 'function');
+  await teardown.dispose();
+  assert.deepEqual(state.disposeHandlers, []);
 });
 
 test('行配置缺项时依然能装载（默认值来自 normalizeConfig）', async () => {

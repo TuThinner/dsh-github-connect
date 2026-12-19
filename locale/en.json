@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "GitHub connection",
+    "description": "Connect GitHub from DSH: confirm in your browser and keep the token on this device.",
+    "detail": "docs/DETAIL.en.md"
+  }
+}

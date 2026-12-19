@@ -118,8 +118,9 @@ check('调用 window.__ModuleLoader__.load', clientSource.includes('__ModuleLoad
 const required = [...clientSource.matchAll(/require\(\s*["']([^"']+)["']\s*\)/g)].map((match) => match[1]);
 const foreign = required.filter((name) => !SEED_MODULES.has(name));
 check('require 的都是种子表裸名', foreign.length === 0, foreign.join(', '));
-check('注册了 plugins.item 槽位', clientSource.includes('plugins.item'));
-check('注册的 id 与本包名一致', clientSource.includes(`id: "${PACKAGE_NAME}"`));
+check('注册了 plugins.bundle.config 槽位（组合包必须用它，plugins.item 只属于官方插件）', clientSource.includes('plugins.bundle.config'));
+check('槽位 key 就是本包名', /name:\s*["']plugins\.bundle\.config["'][\s\S]{0,200}?key:\s*PKG/.test(clientSource) || clientSource.includes(`key: "${PACKAGE_NAME}"`));
+check('不再注册 plugins.item / settings.section', !clientSource.includes('"plugins.item"') && !clientSource.includes('"settings.section"'));
 
 section('组合后的行树（DSH 自己的加载器）');
 let composed;

@@ -51,6 +51,14 @@ function fakeConnection() {
       calls.push('start');
       return { ok: true, flow: 'device', pending: { userCode: 'ABCD-1234', authorizeUrl: 'https://github.com/login/device?user_code=ABCD-1234', expiresAt: 1 } };
     },
+    arm: async (options) => {
+      calls.push(['arm', options]);
+      return { ok: true, flow: 'device', prestaged: true, armed: { attempt: 'a1', userCode: 'ABCD-1234', authorizeUrl: 'https://github.com/login/device?user_code=ABCD-1234', expiresAt: 2 } };
+    },
+    claim: (attempt) => {
+      calls.push(['claim', attempt]);
+      return { ok: true, pending: { attempt, userCode: 'ABCD-1234', expiresAt: 2 } };
+    },
     cancel: () => {
       calls.push('cancel');
       return { ok: true, cancelled: true };
@@ -72,6 +80,9 @@ function table(overrides = {}) {
     connection,
     getOrigin: () => (overrides.origin === null ? undefined : ORIGIN),
     selfCheck: overrides.selfCheck,
+    log: overrides.log,
+    opener: overrides.opener,
+    capabilities: overrides.capabilities,
   });
   return { connection, routes };
 }
@@ -85,14 +96,32 @@ const find = (routes, path) => {
 const paths = {
   status: `${ROUTE_PREFIX}/status`,
   peek: `${ROUTE_PREFIX}/peek`,
+  arm: `${ROUTE_PREFIX}/arm`,
+  claim: `${ROUTE_PREFIX}/claim`,
   start: `${ROUTE_PREFIX}/start`,
+  open: `${ROUTE_PREFIX}/open`,
+  event: `${ROUTE_PREFIX}/event`,
+  log: `${ROUTE_PREFIX}/log`,
   cancel: `${ROUTE_PREFIX}/cancel`,
   refresh: `${ROUTE_PREFIX}/refresh`,
   disconnect: `${ROUTE_PREFIX}/disconnect`,
   selfcheck: `${ROUTE_PREFIX}/selfcheck`,
 };
 
-test('端点表覆盖七个动作，且都是 exact 路由', () => {
+/** 带 JSON 请求体的假 req（readJsonBody 会去 on('data'/'end') 上读）。 */
+function fakeJsonReq(body, { method = 'POST', headers = {}, origin = ORIGIN } = {}) {
+  const req = fakeReq({ method, headers, origin });
+  req.url = '/';
+  req.on = (event, handler) => {
+    if (event === 'data') handler(Buffer.from(JSON.stringify(body)));
+    if (event === 'end') handler();
+    return req;
+  };
+  req.destroy = () => {};
+  return req;
+}
+
+test('端点表覆盖十二个动作，且都是 exact 路由', () => {
   const { routes } = table();
   assert.deepEqual(
     routes.map((route) => route.path).sort(),
@@ -233,4 +262,136 @@ test('端点里没有任何硬编码令牌', () => {
   const { routes } = table();
   const serialized = JSON.stringify(routes.map((route) => route.path));
   assert.equal(serialized.includes(TOKEN), false);
+});
+
+// ------------------------------------------------------------ 0.1.2：预取 / 打开 / 日志
+
+test('/arm：预取设备码，force 透传给状态机', async () => {
+  const { connection, routes } = table();
+  const res = fakeRes();
+  await find(routes, paths.arm).handler(fakeJsonReq({ force: true }), res);
+  assert.equal(res.captured.status, 200);
+  const payload = JSON.parse(res.captured.body);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.armed.userCode, 'ABCD-1234');
+  assert.deepEqual(connection.calls.find((call) => Array.isArray(call)), ['arm', { force: true }]);
+});
+
+test('/claim：把 attempt 交给状态机（防止认领到别的码）', async () => {
+  const { connection, routes } = table();
+  const res = fakeRes();
+  await find(routes, paths.claim).handler(fakeJsonReq({ attempt: 'a1' }), res);
+  const payload = JSON.parse(res.captured.body);
+  assert.equal(payload.ok, true);
+  assert.deepEqual(connection.calls.find((call) => Array.isArray(call)), ['claim', 'a1']);
+});
+
+test('/open：真的调用宿主打开器，并记一条日志', async () => {
+  const opened = [];
+  const noted = [];
+  const { routes } = table({
+    opener: {
+      open: async (url) => {
+        opened.push(url);
+        return { ok: true, method: 'rundll32', command: 'rundll32.exe', url };
+      },
+    },
+    log: { info: (event, message) => noted.push([event, message]), warn: () => {}, error: () => {} },
+  });
+  const res = fakeRes();
+  await find(routes, paths.open).handler(fakeJsonReq({ url: 'https://github.com/login/device?user_code=ABCD-1234' }), res);
+  const payload = JSON.parse(res.captured.body);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.opened, true);
+  assert.equal(payload.method, 'rundll32');
+  assert.deepEqual(opened, ['https://github.com/login/device?user_code=ABCD-1234']);
+  assert.ok(noted.some(([event]) => event === 'open.host'), '打开动作必须留痕');
+});
+
+test('/open：没有打开器 / 打开器失败时如实返回 opened=false（不是 500）', async () => {
+  const bare = table();
+  const bareRes = fakeRes();
+  await find(bare.routes, paths.open).handler(fakeJsonReq({ url: 'https://github.com/login/device' }), bareRes);
+  const barePayload = JSON.parse(bareRes.captured.body);
+  assert.equal(barePayload.ok, true);
+  assert.equal(barePayload.opened, false);
+  assert.match(barePayload.error, /打开器/);
+
+  const failing = table({ opener: { open: async () => ({ ok: false, error: '启动 rundll32 失败：EPERM' }) } });
+  const failRes = fakeRes();
+  await find(failing.routes, paths.open).handler(fakeJsonReq({ url: 'https://github.com/login/device' }), failRes);
+  const failPayload = JSON.parse(failRes.captured.body);
+  assert.equal(failPayload.opened, false);
+  assert.match(failPayload.error, /EPERM/);
+});
+
+test('/event：只接受白名单事件；未知事件不写日志', async () => {
+  const noted = [];
+  const { routes } = table({
+    log: {
+      info: (event, message, data) => noted.push([event, message, data]),
+      warn: (event, message, data) => noted.push([event, message, data]),
+      error: () => {},
+    },
+  });
+  const okRes = fakeRes();
+  await find(routes, paths.event).handler(fakeJsonReq({ event: 'open.client', ok: false, detail: '被拦截' }), okRes);
+  assert.equal(JSON.parse(okRes.captured.body).ok, true);
+  assert.equal(noted.length, 1);
+  assert.equal(noted[0][0], 'open.client');
+
+  const badRes = fakeRes();
+  await find(routes, paths.event).handler(fakeJsonReq({ event: 'evil.event' }), badRes);
+  assert.equal(JSON.parse(badRes.captured.body).ok, false);
+  assert.equal(noted.length, 1, '未知事件不能落日志');
+});
+
+test('/log：返回最近日志 + 元信息（文件位置），limit/since 生效', async () => {
+  const entries = [
+    { seq: 1, ms: 1, level: 'info', event: 'arm.ok', message: '已预取设备码' },
+    { seq: 2, ms: 2, level: 'warn', event: 'network.fail', message: '不可达' },
+  ];
+  const { routes } = table({
+    log: {
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+      recent: (limit, options) => entries.filter((entry) => (options?.since === undefined ? true : entry.seq > options.since)).slice(-limit),
+      describe: () => ({ available: true, file: 'C:/logs/connect.jsonl', entries: 2 }),
+    },
+  });
+  const res = fakeRes();
+  res.url = undefined;
+  const req = fakeReq();
+  req.url = '/?limit=10&since=1';
+  await find(routes, paths.log).handler(req, res);
+  const payload = JSON.parse(res.captured.body);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.meta.file, 'C:/logs/connect.jsonl');
+  assert.deepEqual(payload.entries.map((entry) => entry.seq), [2], 'since 之后只该有第 2 条');
+});
+
+test('/log：没有日志器时返回空列表而不是 500（旧宿主/最小宿主也要能开卡片）', async () => {
+  const { routes } = table();
+  const res = fakeRes();
+  const req = fakeReq();
+  req.url = '/';
+  await find(routes, paths.log).handler(req, res);
+  const payload = JSON.parse(res.captured.body);
+  assert.equal(payload.ok, true);
+  assert.deepEqual(payload.entries, []);
+  assert.equal(payload.meta.available, false);
+});
+
+test('/open 与 /event 同样要求自定义头，且只收 POST', async () => {
+  const { routes } = table();
+  const missing = fakeRes();
+  const req = fakeJsonReq({ url: 'https://github.com/x' });
+  delete req.headers[ROUTE_HEADER];
+  await find(routes, paths.open).handler(req, missing);
+  assert.equal(missing.captured.status, 403);
+
+  const wrongMethod = fakeRes();
+  await find(routes, paths.event).handler(fakeReq({ method: 'GET' }), wrongMethod);
+  assert.equal(wrongMethod.captured.status, 405);
 });

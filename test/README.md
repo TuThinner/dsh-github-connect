@@ -10,7 +10,8 @@
 ```powershell
 $env:NODE_OPTIONS=""
 node --test --test-isolation=none test/apply.test.mjs test/client.test.mjs test/config.test.mjs `
-  test/connection.test.mjs test/e2e.test.mjs test/oauth.test.mjs test/routes.test.mjs
+  test/connection.test.mjs test/e2e.test.mjs test/log.test.mjs test/oauth.test.mjs `
+  test/opener.test.mjs test/routes.test.mjs
 ```
 
 > `--test-isolation=none` 让所有文件在同一个进程里跑。在受限沙箱（例如 DSH 自己的工作区沙箱）里
@@ -23,7 +24,7 @@ node --test --test-isolation=none test/apply.test.mjs test/client.test.mjs test/
 | --- | --- |
 | `oauth.test.mjs` | 授权引擎：设备码、轮询（`authorization_pending` / `slow_down` / `expired_token` / `access_denied` / 取消 / 超时 / 网络失败）、入口竞速回退、本地回调（client secret 与 PKCE、state 校验、端口占用、服务一定关闭）、令牌不外泄 |
 | `connection.test.mjs` | 连接状态机：起始状态、身份校验、写入凭据、重复 start 复用、取消、断开、权限归一化，以及「校验暂时失败不该被当成未连接」 |
-| `client.test.mjs` | 浏览器半边渲染（影子 React + 假 DOM/定时器/剪贴板，把 `lib/client.js` 当**真模块**加载），含 4 条**桥接测试**：真 `routeTable` 接到卡片自己的 `fetch` 上，只假掉 GitHub |
+| `client.test.mjs` | 浏览器半边渲染（影子 React + 假 DOM/定时器/剪贴板，把 `lib/client.js` 当**真模块**加载）：首屏/加载/失败/授权/已连接、README 弹窗与正文同步、4 条桥接测试 |
 | `routes.test.mjs` | 端点表与安全：缺自定义头 403、跨源 403、loopback 同源放行、405、500、令牌不外泄，以及只读的自检端点 |
 | `config.test.mjs` | 配置归一化：默认值、非法值收敛、数值夹取、数组过滤、不改入参 |
 | `apply.test.mjs` | 真实 `apply()` + 假 cordis 上下文：服务/端点/命令都挂上、缺服务也能装载、自检报告装载事实 |
